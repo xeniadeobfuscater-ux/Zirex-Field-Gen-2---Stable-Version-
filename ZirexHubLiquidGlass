@@ -1,0 +1,744 @@
+--[[
+	ZirexGlass
+	Professional spring-animated glassmorphism UI library for Roblox.
+
+	Version: 2.1.0
+	License: MIT (or your preferred license)
+
+	Example:
+		local Zirex = require(game.ReplicatedStorage:WaitForChild("ZirexGlass"))
+
+		local hub = Zirex.new("Zirex Hub")
+
+		hub:Button("Say Hello", function()
+			hub:Notify("Hello!")
+		end)
+
+		hub:Toggle("Music", false, function(enabled)
+			print("Music:", enabled)
+		end)
+
+		hub:Slider("Volume", 0, 100, 50, function(value)
+			print("Volume:", value)
+		end)
+
+		local combat = hub:Tab("Combat")
+		combat:Toggle("Aimbot", false, function(on) end)
+		combat:Slider("FOV", 50, 400, 120, function(v) end)
+
+		local visuals = hub:Tab("Visuals")
+		visuals:Button("Reload Config", function() end)
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+
+local WHITE = Color3.new(1, 1, 1)
+local BLACK = Color3.new(0, 0, 0)
+
+local Library = {}
+Library.__index = Library
+
+-- ─────────────────────────────────────────────────────────────
+-- Helpers
+-- ─────────────────────────────────────────────────────────────
+
+local function create(className: string, properties: {[string]: any}, parent: Instance?): Instance
+	local instance = Instance.new(className)
+	for key, value in properties do
+		instance[key] = value
+	end
+	if parent then
+		instance.Parent = parent
+	end
+	return instance
+end
+
+local function tween(instance: Instance, duration: number, properties: {[string]: any})
+	TweenService:Create(instance, TweenInfo.new(duration, Enum.EasingStyle.Quint), properties):Play()
+end
+
+local function corner(instance: Instance, radius: UDim?)
+	create("UICorner", {
+		CornerRadius = radius or UDim.new(1, 0)
+	}, instance)
+end
+
+local function applyGlass(instance: Instance, transparency: number, radius: UDim?, color: Color3?)
+	instance.BackgroundColor3 = color or WHITE
+	instance.BackgroundTransparency = transparency
+	instance.BorderSizePixel = 0
+	corner(instance, radius)
+
+	local stroke = create("UIStroke", {
+		Color = WHITE,
+		Thickness = 1.3,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	}, instance)
+
+	return create("UIGradient", {
+		Rotation = 55,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.1),
+			NumberSequenceKeypoint.new(0.5, 0.92),
+			NumberSequenceKeypoint.new(1, 0.35)
+		})
+	}, stroke)
+end
+
+local function createLabel(parent: Instance, text: string, properties: {[string]: any}?): TextLabel
+	local label = create("TextLabel", {
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = WHITE,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left
+	}, parent) :: TextLabel
+
+	if properties then
+		for key, value in properties do
+			label[key] = value
+		end
+	end
+	return label
+end
+
+local function createButton(parent: Instance, properties: {[string]: any}?): TextButton
+	local button = create("TextButton", {
+		Text = "",
+		AutoButtonColor = false,
+		BackgroundTransparency = 1,
+		TextColor3 = WHITE,
+		Font = Enum.Font.GothamBold,
+		TextSize = 22
+	}, parent) :: TextButton
+
+	if properties then
+		for key, value in properties do
+			button[key] = value
+		end
+	end
+	return button
+end
+
+local function isPress(input: InputObject): boolean
+	return input.UserInputType == Enum.UserInputType.Touch
+		or input.UserInputType == Enum.UserInputType.MouseButton1
+end
+
+-- ─────────────────────────────────────────────────────────────
+-- Spring Physics
+-- ─────────────────────────────────────────────────────────────
+
+function Library:_spring(start: number, frequency: number, damping: number, apply: (number, number) -> ())
+	local spring = {
+		x = start,
+		v = 0,
+		t = start,
+		f = frequency * 2 * math.pi,
+		z = damping,
+		apply = apply
+	}
+
+	function spring.set(target: number)
+		spring.t = target
+		self.springs[spring] = true
+	end
+
+	apply(start, 0)
+	return spring
+end
+
+-- ─────────────────────────────────────────────────────────────
+-- Drag Handling
+-- ─────────────────────────────────────────────────────────────
+
+function Library:_drag(
+	handle: GuiObject,
+	onStart: ((InputObject) -> ())?,
+	onMove: ((InputObject) -> ())?,
+	onEnd: (() -> ())?
+)
+	handle.InputBegan:Connect(function(input)
+		if self.dragging or not isPress(input) then
+			return
+		end
+
+		self.dragging = true
+		if onStart then
+			onStart(input)
+		end
+
+		local moveConnection: RBXScriptConnection
+		local endConnection: RBXScriptConnection
+
+		moveConnection = UserInputService.InputChanged:Connect(function(changed)
+			if changed == input
+				or (input.UserInputType == Enum.UserInputType.MouseButton1
+					and changed.UserInputType == Enum.UserInputType.MouseMovement)
+			then
+				if onMove then
+					onMove(changed)
+				end
+			end
+		end)
+
+		endConnection = UserInputService.InputEnded:Connect(function(ended)
+			if ended == input
+				or (ended.UserInputType == Enum.UserInputType.MouseButton1
+					and input.UserInputType == ended.UserInputType)
+			then
+				moveConnection:Disconnect()
+				endConnection:Disconnect()
+				self.dragging = false
+				if onEnd then
+					onEnd()
+				end
+			end
+		end)
+	end)
+end
+
+-- ─────────────────────────────────────────────────────────────
+-- Constructor
+-- ─────────────────────────────────────────────────────────────
+
+function Library.new(title: string)
+	local self = setmetatable({
+		springs = {},
+		count = 0,
+		dragging = false
+	}, Library)
+
+	self.Gui = create("ScreenGui", {
+		Name = "ZirexGlass",
+		ResetOnSpawn = false,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	}, Players.LocalPlayer:WaitForChild("PlayerGui")) :: ScreenGui
+
+	self.Blur = create("BlurEffect", {
+		Size = 0
+	}, Lighting) :: BlurEffect
+
+	-- Spring update loop
+	local connection = RunService.RenderStepped:Connect(function(deltaTime)
+		local step = math.min(deltaTime, 1 / 30) / 4
+
+		for spring in self.springs do
+			for _ = 1, 4 do
+				spring.v += (spring.f * spring.f * (spring.t - spring.x) - 2 * spring.z * spring.f * spring.v) * step
+				spring.x += spring.v * step
+			end
+
+			if math.abs(spring.t - spring.x) < 0.0005 and math.abs(spring.v) < 0.005 then
+				spring.x = spring.t
+				spring.v = 0
+				self.springs[spring] = nil
+			end
+
+			spring.apply(spring.x, spring.v)
+		end
+	end)
+
+	self.Gui.Destroying:Connect(function()
+		connection:Disconnect()
+		self.Blur:Destroy()
+	end)
+
+	-- Main window
+	local window = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(320, 360),
+		Position = UDim2.fromScale(0.5, 0.5)
+	}, self.Gui) :: Frame
+
+	local windowGradient = applyGlass(window, 0.28, UDim.new(0, 32), BLACK)
+	local windowScale = create("UIScale", {}, window)
+
+	-- Header
+	local header = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 58),
+		BackgroundTransparency = 1,
+		Active = true
+	}, window)
+
+	createLabel(header, title, {
+		Position = UDim2.fromOffset(22, 0),
+		Size = UDim2.new(1, -80, 1, 0),
+		Font = Enum.Font.GothamBold,
+		TextSize = 20
+	})
+
+	local minimizeButton = createButton(header, {
+		Text = "–",
+		Position = UDim2.new(1, -50, 0, 12),
+		Size = UDim2.fromOffset(34, 34)
+	})
+	applyGlass(minimizeButton, 0.85)
+
+	-- Content list
+	self.List = create("ScrollingFrame", {
+		Position = UDim2.fromOffset(12, 60),
+		Size = UDim2.new(1, -24, 1, -72),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 0,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y
+	}, window) :: ScrollingFrame
+
+	create("UIListLayout", {
+		Padding = UDim.new(0, 10),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center
+	}, self.List)
+
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, 4),
+		PaddingBottom = UDim.new(0, 4)
+	}, self.List)
+
+	-- Floating launcher
+	local launcher = createButton(self.Gui, {
+		Text = "Z",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0, 46, 0.5, 0),
+		Size = UDim2.fromOffset(58, 58)
+	})
+	local launcherGradient = applyGlass(launcher, 0.3, nil, BLACK)
+	local launcherScale = create("UIScale", {
+		Scale = 0
+	}, launcher)
+
+	local homePosition = UDim2.fromScale(0.5, 0.5)
+
+	local morph = self:_spring(0, 3, 0.78, function(progress)
+		windowScale.Scale = math.max(0.12 + 0.88 * progress, 0)
+		window.Position = launcher.Position:Lerp(homePosition, progress)
+		window.Visible = progress > 0.04
+		launcherScale.Scale = math.clamp(1 - progress * 1.4, 0, 1.15)
+		launcher.Visible = progress < 0.7
+		self.Blur.Size = math.clamp(progress, 0, 1) * 16
+	end)
+	morph.set(1)
+
+	minimizeButton.Activated:Connect(function()
+		morph.set(0)
+	end)
+
+	-- Window dragging
+	local dragStart: Vector2
+	local homeStart: UDim2
+
+	self:_drag(header, function(input)
+		dragStart = input.Position
+		homeStart = homePosition
+	end, function(input)
+		local delta = input.Position - dragStart
+		homePosition = homeStart + UDim2.fromOffset(delta.X, delta.Y)
+		window.Position = homePosition
+	end)
+
+	-- Launcher drag + open
+	local launcherMoved = false
+	local launcherStartPos: UDim2
+	local launcherDragStart: Vector2
+
+	self:_drag(launcher, function(input)
+		launcherDragStart = input.Position
+		launcherStartPos = launcher.Position
+		launcherMoved = false
+		tween(launcher, 0.15, { Size = UDim2.fromOffset(66, 66) })
+	end, function(input)
+		local delta = input.Position - launcherDragStart
+		if delta.Magnitude > 8 then
+			launcherMoved = true
+		end
+		if launcherMoved then
+			launcher.Position = launcherStartPos + UDim2.fromOffset(delta.X, delta.Y)
+		end
+	end, function()
+		tween(launcher, 0.3, { Size = UDim2.fromOffset(58, 58) })
+		if not launcherMoved then
+			morph.set(1)
+		end
+	end)
+
+	-- Subtle rotating light on glass edges
+	for _, gradient in { windowGradient, launcherGradient } do
+		TweenService:Create(gradient, TweenInfo.new(6, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1), {
+			Rotation = 415
+		}):Play()
+	end
+
+	return self
+end
+
+-- ─────────────────────────────────────────────────────────────
+-- Internal Row Builder
+-- ─────────────────────────────────────────────────────────────
+
+function Library:_row(height: number): TextButton
+	local row = createButton(self.List, {
+		Size = UDim2.new(1, -8, 0, height)
+	})
+	applyGlass(row, 0.9, UDim.new(0, 20))
+
+	local scale = create("UIScale", {}, row)
+	local spring = self:_spring(0.8, 4, 0.55, function(value)
+		scale.Scale = value
+	end)
+
+	self.count = (self.count or 0) + 1
+	task.delay(math.min(self.count, 8) * 0.06, spring.set, 1)
+
+	row.InputBegan:Connect(function(input)
+		if not isPress(input) then
+			return
+		end
+
+		spring.set(0.96)
+		tween(row, 0.12, { BackgroundTransparency = 0.8 })
+
+		-- Liquid droplet effect
+		local localX = math.clamp(
+			input.Position.X - row.AbsolutePosition.X,
+			height / 2,
+			row.AbsoluteSize.X - height / 2
+		)
+
+		local drop = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0, localX, 0.5, 0),
+			BackgroundColor3 = WHITE,
+			BackgroundTransparency = 0.75,
+			BorderSizePixel = 0
+		}, row)
+		corner(drop)
+
+		tween(drop, 0.45, {
+			Size = UDim2.fromOffset(height, height),
+			BackgroundTransparency = 1
+		})
+		task.delay(0.5, drop.Destroy, drop)
+	end)
+
+	local function release()
+		spring.set(1)
+		tween(row, 0.3, { BackgroundTransparency = 0.9 })
+	end
+
+	row.InputEnded:Connect(function(input)
+		if isPress(input) then
+			release()
+		end
+	end)
+	row.MouseLeave:Connect(release)
+
+	return row
+end
+
+-- ─────────────────────────────────────────────────────────────
+-- Public Components
+-- ─────────────────────────────────────────────────────────────
+
+function Library:Button(text: string, callback: (() -> ())?)
+	local row = self:_row(50)
+	createLabel(row, text, {
+		Size = UDim2.fromScale(1, 1),
+		TextXAlignment = Enum.TextXAlignment.Center
+	})
+
+	row.Activated:Connect(function()
+		if callback then
+			task.spawn(callback)
+		end
+	end)
+end
+
+function Library:Toggle(text: string, default: boolean?, callback: ((boolean) -> ())?)
+	local state = default == true
+	local row = self:_row(54)
+
+	createLabel(row, text, {
+		Position = UDim2.fromOffset(16, 0),
+		Size = UDim2.new(1, -90, 1, 0)
+	})
+
+	local hit = createButton(row, {
+		Position = UDim2.new(1, -72, 0.5, -16),
+		Size = UDim2.fromOffset(60, 32)
+	})
+	applyGlass(hit, 0.8)
+
+	local knob = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BorderSizePixel = 0
+	}, hit)
+	corner(knob)
+
+	local held = false
+	local position = self:_spring(state and 1 or 0, 3.8, 0.72, function(x, velocity)
+		local alpha = math.clamp(x, 0, 1)
+		local width = (held and 36 or 28) + math.min(math.abs(velocity) * 2, 12)
+
+		knob.Size = UDim2.fromOffset(width, held and 30 or 26)
+		knob.Position = UDim2.new(0, 3 + width / 2 + alpha * (54 - width), 0.5, 0)
+		knob.BackgroundColor3 = WHITE:Lerp(BLACK, alpha)
+		hit.BackgroundTransparency = 0.8 * (1 - alpha)
+	end)
+
+	local function set(value: boolean)
+		position.set(value and 1 or 0)
+		if value \~= state then
+			state = value
+			if callback then
+				task.spawn(callback, state)
+			end
+		end
+	end
+
+	local dragStartX: number
+	local startAlpha: number
+	local moved = false
+
+	self:_drag(hit, function(input)
+		dragStartX = input.Position.X
+		startAlpha = state and 1 or 0
+		moved = false
+		held = true
+		self.List.ScrollingEnabled = false
+		position.set(position.t)
+	end, function(input)
+		local delta = input.Position.X - dragStartX
+		if math.abs(delta) > 4 then
+			moved = true
+		end
+		position.set(math.clamp(startAlpha + delta / 26, 0, 1))
+	end, function()
+		held = false
+		self.List.ScrollingEnabled = true
+		if moved then
+			set(position.t > 0.5)
+		else
+			set(not state)
+		end
+	end)
+
+	row.Activated:Connect(function()
+		set(not state)
+	end)
+end
+
+function Library:Slider(text: string, min: number, max: number, default: number?, callback: ((number) -> ())?)
+	assert(max > min, "Slider max must be greater than min")
+
+	local row = self:_row(72)
+
+	createLabel(row, text, {
+		Position = UDim2.fromOffset(16, 9),
+		Size = UDim2.new(1, -90, 0, 22)
+	})
+
+	local numberLabel = createLabel(row, "", {
+		Position = UDim2.new(1, -76, 0, 9),
+		Size = UDim2.fromOffset(60, 22),
+		TextXAlignment = Enum.TextXAlignment.Right
+	})
+
+	local hit = createButton(row, {
+		Position = UDim2.fromOffset(22, 34),
+		Size = UDim2.new(1, -44, 0, 34)
+	})
+
+	local track = create("Frame", {
+		Position = UDim2.new(0, 0, 0.5, -4),
+		Size = UDim2.new(1, 0, 0, 8)
+	}, hit)
+	applyGlass(track, 0.8)
+
+	local fill = create("Frame", {
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0
+	}, track)
+	corner(fill)
+
+	local knob = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		ZIndex = 2
+	}, track)
+	applyGlass(knob, 0)
+
+	local value = math.clamp(math.floor((default or min) + 0.5), min, max)
+	local alpha = (value - min) / (max - min)
+	local lens = 0
+
+	local function draw(x: number, velocity: number)
+		local a = math.clamp(x, 0, 1)
+		local stretch = math.min(math.abs(velocity) * 8, 18)
+
+		fill.Size = UDim2.fromScale(a, 1)
+		knob.Position = UDim2.fromScale(a, 0.5)
+		knob.Size = UDim2.fromOffset(32 + 12 * lens + stretch, 20 + 10 * lens - stretch * 0.25)
+		knob.BackgroundTransparency = math.clamp(lens * 0.75, 0, 1)
+	end
+
+	local position = self:_spring(alpha, 5, 0.85, draw)
+	local grow = self:_spring(0, 4, 0.6, function(x)
+		lens = x
+		draw(position.x, position.v)
+	end)
+
+	numberLabel.Text = tostring(value)
+
+	local function move(input: InputObject)
+		local a = math.clamp(
+			(input.Position.X - hit.AbsolutePosition.X) / math.max(hit.AbsoluteSize.X, 1),
+			0, 1
+		)
+		position.set(a)
+
+		local newValue = math.clamp(math.floor(min + a * (max - min) + 0.5), min, max)
+		if newValue \~= value then
+			value = newValue
+			numberLabel.Text = tostring(value)
+			if callback then
+				task.spawn(callback, value)
+			end
+		end
+	end
+
+	self:_drag(hit, function(input)
+		self.List.ScrollingEnabled = false
+		grow.set(1)
+		move(input)
+	end, move, function()
+		self.List.ScrollingEnabled = true
+		grow.set(0)
+		position.set((value - min) / (max - min))
+	end)
+end
+
+function Library:Notify(text: string)
+	if self.toast then
+		self.toast:Destroy()
+	end
+
+	local toast = createLabel(self.Gui, text, {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, -60),
+		Size = UDim2.fromOffset(260, 46),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = 5
+	})
+	applyGlass(toast, 0.25, nil, BLACK)
+	self.toast = toast
+
+	tween(toast, 0.5, { Position = UDim2.new(0.5, 0, 0, 16) })
+
+	task.delay(2.5, function()
+		if not toast.Parent then
+			return
+		end
+		tween(toast, 0.4, { Position = UDim2.new(0.5, 0, 0, -60) })
+		task.wait(0.4)
+		toast:Destroy()
+	end)
+end
+
+function Library:Tab(name: string)
+	if not self.tabs then
+		local window = self.List.Parent
+		self.List.Visible = false
+		self.tabs = {}
+
+		self.tabBar = create("ScrollingFrame", {
+			Position = UDim2.fromOffset(16, 58),
+			Size = UDim2.new(1, -32, 0, 36),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ScrollBarThickness = 0,
+			CanvasSize = UDim2.new(),
+			AutomaticCanvasSize = Enum.AutomaticSize.X,
+			ScrollingDirection = Enum.ScrollingDirection.X
+		}, window)
+
+		create("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal,
+			Padding = UDim.new(0, 8),
+			SortOrder = Enum.SortOrder.LayoutOrder
+		}, self.tabBar)
+
+		create("UIPadding", {
+			PaddingLeft = UDim.new(0, 2),
+			PaddingTop = UDim.new(0, 2)
+		}, self.tabBar)
+	end
+
+	local page = self.List:Clone()
+	for _, child in page:GetChildren() do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+	page.Position = UDim2.fromOffset(12, 100)
+	page.Size = UDim2.new(1, -24, 1, -112)
+	page.Parent = self.List.Parent
+
+	local chip = createButton(self.tabBar, {
+		Text = name,
+		TextSize = 14,
+		Size = UDim2.fromOffset(86, 30)
+	})
+	applyGlass(chip, 0.9)
+
+	local entry = {
+		page = page,
+		chip = chip
+	}
+	table.insert(self.tabs, entry)
+
+	local function select()
+		for _, tab in self.tabs do
+			local active = tab == entry
+			tab.page.Visible = active
+			tween(tab.chip, 0.25, {
+				BackgroundTransparency = active and 0 or 0.9,
+				TextColor3 = active and BLACK or WHITE
+			})
+		end
+
+		page.Position = UDim2.fromOffset(36, 100)
+		tween(page, 0.35, { Position = UDim2.fromOffset(12, 100) })
+	end
+
+	chip.Activated:Connect(select)
+	page.Visible = false
+
+	if #self.tabs == 1 then
+		select()
+	end
+
+	-- Return a proxy so the tab has the same API
+	return setmetatable({
+		List = page,
+		count = 0,
+		springs = self.springs,
+		_spring = self._spring,
+		_drag = self._drag,
+		_row = self._row
+	}, { __index = self })
+end
+
+function Library:Destroy()
+	if self.Gui then
+		self.Gui:Destroy()
+	end
+end
+
+return Library
